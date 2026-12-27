@@ -192,16 +192,16 @@ class TestWave2BAndWave3(unittest.IsolatedAsyncioTestCase):
     async def test_hiringthing_custom_domain_and_salary(self):
         board = (
             '<meta property="og:title" content="Johnny Markets">'
-            '<div data-react-class="JobBoardFilters" data-react-props=\'{"remotePositions":["7"]}\'></div>'
+            '<div data-react-class="HiringThing.Components.JobFiltersContainer" data-react-props=\'{"remotePositions":["7"]}\'></div>'
             '<div class="job-container" data-job-id="7"><h2>Store Lead</h2>'
             '<div class="job-location">Grand Rapids, MI</div>'
-            '<a href="/jobs/7">Apply</a>'
-            '<div data-react-class="JobSalary" data-react-props=\'{"minSalary":{"amount":22,"currency":"USD"},"maxSalary":{"amount":26,"currency":"USD"},"payFrequency":"hour"}\'></div></div>'
+            '<a href="/job/7/store-lead">Apply</a>'
+            '<div data-react-class="HiringThing.Components.JobSalary" data-react-props=\'{"minSalary":{"amount":"22","currency":"USD"},"maxSalary":{"amount":"26","currency":"USD"},"payFrequency":"hourly"}\'></div></div>'
         )
         detail = '<script type="application/ld+json">{"@type":"JobPosting","description":"<p>Run store.</p>","datePosted":"2026-12-23"}</script>'
 
         def route(method, url, data, headers):
-            if url.endswith("/jobs/7"):
+            if "/job/7/" in url:
                 return 200, detail, {}
             return 200, board, {}
 

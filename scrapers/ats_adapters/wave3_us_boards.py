@@ -266,7 +266,7 @@ async def extract_careerplug(http: Any, slug_or_url: str, full_content: bool) ->
 # ============================================================================
 # 2. HiringThing (custom partner domains supported)
 # ============================================================================
-_HT_JOB_PATH_RE = re.compile(r"^/jobs/(\d+)$")
+_HT_JOB_PATH_RE = re.compile(r"^/jobs?/(\d+)(?:/|$)")
 
 
 async def extract_hiringthing(http: Any, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -294,7 +294,7 @@ async def extract_hiringthing(http: Any, slug_or_url: str, full_content: bool) -
         return st, []
 
     soup = BeautifulSoup(body, "html.parser")
-    filters_el = soup.find(attrs={"data-react-class": "JobBoardFilters"})
+    filters_el = soup.find(attrs={"data-react-class": lambda v: v in ("JobBoardFilters", "HiringThing.Components.JobFiltersContainer")})
     if filters_el is None and not soup.find(class_="job-container"):
         return st, []
     remote_ids: set[str] = set()
@@ -333,22 +333,26 @@ async def extract_hiringthing(http: Any, slug_or_url: str, full_content: bool) -
             work_mode="Remote" if jid in remote_ids else "",
             extracted_at=extracted_at,
         )
-        sal_el = card.find(attrs={"data-react-class": "JobSalary"})
+        sal_el = card.find(attrs={"data-react-class": lambda v: v in ("JobSalary", "HiringThing.Components.JobSalary")})
         if sal_el is not None:
             try:
                 sp = json.loads(str(sal_el.get("data-react-props") or "{}"))
-                lo = (sp.get("minSalary") or {}).get("amount") if isinstance(sp.get("minSalary"), dict) else None
-                hi = (sp.get("maxSalary") or {}).get("amount") if isinstance(sp.get("maxSalary"), dict) else None
-                if isinstance(lo, (int, float)) and lo > 0:
-                    rec["salary_min"] = float(lo)
-                if isinstance(hi, (int, float)) and hi > 0:
-                    rec["salary_max"] = float(hi)
+                lo_raw = (sp.get("minSalary") or {}).get("amount") if isinstance(sp.get("minSalary"), dict) else None
+                hi_raw = (sp.get("maxSalary") or {}).get("amount") if isinstance(sp.get("maxSalary"), dict) else None
+                for fld, raw_v in (("salary_min", lo_raw), ("salary_max", hi_raw)):
+                    try:
+                        fv = float(raw_v) if raw_v not in (None, "") and not isinstance(raw_v, bool) else 0.0
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    if fv > 0:
+                        rec[fld] = fv
                 cur = ((sp.get("minSalary") or {}).get("currency") or (sp.get("maxSalary") or {}).get("currency") or "")
                 if cur and (rec.get("salary_min") or rec.get("salary_max")):
                     rec["salary_currency"] = str(cur).upper()
-                per = collapse(sp.get("payFrequency")).lower()
-                if per in ("hour", "day", "week", "month", "year"):
-                    rec["salary_period"] = per
+                per_raw = collapse(sp.get("payFrequency")).lower()
+                per_map = {"hourly": "hour", "hour": "hour", "daily": "day", "day": "day", "weekly": "week", "week": "week", "monthly": "month", "month": "month", "yearly": "year", "annual": "year", "annually": "year", "year": "year"}
+                if per_raw in per_map:
+                    rec["salary_period"] = per_map[per_raw]
             except ValueError:
                 pass
         jobs.append(rec)
