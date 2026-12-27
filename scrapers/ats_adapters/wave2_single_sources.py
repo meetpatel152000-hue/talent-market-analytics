@@ -1380,7 +1380,10 @@ _YC_MAX_COMPANY_PAGES = 1_000
 _YC_API_BUDGET_S = 330.0
 _YC_PAGES_BUDGET_S = 750.0
 _YC_TOTAL_BUDGET_S = 1100.0
-_YC_REL_AGE_RE = re.compile(r"^\s*(\d+)\s*(minute|hour|day|week|month|year)s?\s*$", re.I)
+_YC_REL_AGE_RE = re.compile(
+    r"^\s*(?:(?:about|over|almost|around|nearly|less\s+than)\s+)?(\d+|an?)\s*(minute|hour|day|week|month|year)s?(?:\s+ago)?\s*$",
+    re.I,
+)
 _YC_REL_SECS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 2592000, "year": 31536000}
 _YC_SAL_RANGE_RE = re.compile(r"([$€£₹])\s*(\d+(?:\.\d+)?)\s*([KkMm])?\s*(?:-|–|to)\s*([$€£₹])?\s*(\d+(?:\.\d+)?)\s*([KkMm])?")
 _YC_SAL_SINGLE_RE = re.compile(r"([$€£₹])\s*(\d+(?:\.\d+)?)\s*([KkMm])?")
@@ -1425,7 +1428,9 @@ def _yc_parse_relative_age(raw: Any) -> str:
     m = _YC_REL_AGE_RE.match(raw)
     if not m:
         return parse_to_iso(raw) if re.search(r"\d{4}", raw) else ""
-    secs = int(m.group(1)) * _YC_REL_SECS.get(m.group(2).lower(), 0)
+    qty_raw = m.group(1).lower()
+    qty = 1 if qty_raw in ("a", "an") else int(qty_raw)
+    secs = qty * _YC_REL_SECS.get(m.group(2).lower(), 0)
     if secs <= 0:
         return ""
     return (datetime.now(timezone.utc) - timedelta(seconds=secs)).isoformat()
@@ -1574,7 +1579,7 @@ async def extract_ycombinator(http: Any, slug: str, full_content: bool) -> Tuple
         async with page_sem:
             if time.monotonic() >= pages_deadline - 1.0:
                 return
-            st, body, _ = await http.request_raw("GET", f"{_YC_WEB_HOST}/companies/{cslug}", headers=html_hdrs)
+            st, body = await http.get_text(f"{_YC_WEB_HOST}/companies/{cslug}", headers=html_hdrs, max_retries=2)
         if st != 200 or not body:
             return
         decoded = html_lib.unescape(body)
@@ -1598,7 +1603,9 @@ async def extract_ycombinator(http: Any, slug: str, full_content: bool) -> Tuple
             seen_jobs.add(aid)
             job_url = upath if upath.startswith("http") else f"{_YC_WEB_HOST}{upath}"
             apply_raw = collapse(item.get("applyUrl"))
-            apply_url = apply_raw if apply_raw.startswith(("http://", "https://")) else job_url
+            # Avoid YC's login wall URL when the public job page URL is readable directly.
+            is_auth_wall = "account.ycombinator.com/authenticate" in apply_raw.lower()
+            apply_url = apply_raw if (apply_raw.startswith(("http://", "https://")) and not is_auth_wall) else job_url
             raw_sal = collapse(item.get("salaryRange"))
             s_min, s_max, s_cur, s_per = _yc_parse_salary(raw_sal)
             raw_age = collapse(item.get("createdAt"))
@@ -1633,18 +1640,39 @@ async def extract_ycombinator(http: Any, slug: str, full_content: bool) -> Tuple
     await _run_waves(hiring_slugs, fetch_company, wave_size=12, deadline=pages_deadline)
 
     if full_content and jobs and time.monotonic() < total_deadline - 2.0:
-        to_enrich = [r for r in jobs if not r.get("content") and "www.ycombinator.com" in (r.get("_yc_detail_url") or "")]
+        recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat()
+        to_enrich = [
+            r for r in jobs
+            if not r.get("content")
+            and "www.ycombinator.com" in (r.get("_yc_detail_url") or "")
+            and (not r.get("posted_at") or r["posted_at"] >= recent_cutoff)
+        ]
+        # Enrich freshest jobs first (US roles ahead of non-US at equal age) so deadline trims oldest rows.
+        to_enrich.sort(key=lambda r: (1 if r.get("is_us") else 0, r.get("posted_at") or ""), reverse=True)
         det_sem = asyncio.Semaphore(_YC_PAGE_CONCURRENCY)
+        enrich_ok = 0
+        enrich_fail = 0
 
         async def hydrate(rec: Dict[str, Any]) -> None:
+            nonlocal enrich_ok, enrich_fail
             async with det_sem:
                 if time.monotonic() >= total_deadline - 1.0:
                     return
-                dst, body, _ = await http.request_raw("GET", rec["_yc_detail_url"], headers=html_hdrs)
+                dst, body = await http.get_text(rec["_yc_detail_url"], headers=html_hdrs, max_retries=2)
             if dst == 200 and body:
                 _yc_apply_detail(rec, body, rec["_yc_id"])
+                if len(rec.get("content") or "") >= 50:
+                    enrich_ok += 1
+                else:
+                    enrich_fail += 1
+            else:
+                enrich_fail += 1
 
         await _run_waves(to_enrich, hydrate, wave_size=12, deadline=total_deadline)
+        print(
+            f"[ycombinator] hiring={len(hiring_slugs)} listed={len(jobs)} to_enrich={len(to_enrich)} enrich_ok={enrich_ok} enrich_fail={enrich_fail}",
+            flush=True,
+        )
 
     for rec in jobs:
         rec.pop("_yc_id", None)

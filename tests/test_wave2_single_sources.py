@@ -259,11 +259,18 @@ class TestWave2SingleSources(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jobs[0]["is_us"], 1)
 
     async def test_ycombinator_hiring_filter_and_props_mismatch_guard(self):
-        postings = [{
-            "id": 77, "title": "Founding Engineer", "url": "/companies/acme/jobs/77-fe",
-            "location": "San Francisco, CA", "salaryRange": "$180K - $220K",
-            "type": "Full-time", "createdAt": "2 days", "companyName": "Acme AI",
-        }]
+        postings = [
+            {
+                "id": 77, "title": "Founding Engineer", "url": "/companies/acme/jobs/77-fe",
+                "applyUrl": "https://account.ycombinator.com/authenticate?continue=foo",
+                "location": "San Francisco, CA", "salaryRange": "$180K - $220K",
+                "type": "Full-time", "createdAt": "2 days", "companyName": "Acme AI",
+            },
+            {
+                "id": 78, "title": "Old Data Role", "url": "/companies/acme/jobs/78-old",
+                "location": "New York, NY", "type": "Full-time", "createdAt": "about 2 months", "companyName": "Acme AI",
+            },
+        ]
         company_html = html.escape(json.dumps({"jobPostings": postings}))
         mismatch_detail = f'<div data-page="{html.escape(json.dumps({"props": {"job": {"id": 999, "description": "WRONG"}}}))}"></div>'
 
@@ -274,18 +281,25 @@ class TestWave2SingleSources(unittest.IsolatedAsyncioTestCase):
                     {"slug": "quiet", "badges": []},
                 ]}
             if url.endswith("/companies/acme"):
-                return 200, company_html, {}
+                return 200, company_html
             if "/jobs/77-fe" in url:
-                return 200, mismatch_detail, {}
-            return 404, "", {}
+                return 200, mismatch_detail
+            return 404, ""
 
-        st, jobs = await w2.extract_ycombinator(FakeHTTP(route), "ycombinator", True)
+        http = FakeHTTP(route)
+        st, jobs = await w2.extract_ycombinator(http, "ycombinator", True)
         self.assertEqual(st, 200)
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(jobs[0]["company_name"], "Acme AI")
-        self.assertEqual(jobs[0]["content"], "")  # mismatched props.job rejected
-        self.assertEqual(jobs[0]["date_source"], "yc_relative")
-        self.assertEqual((jobs[0]["salary_min"], jobs[0]["salary_max"]), (180000.0, 220000.0))
+        self.assertEqual(len(jobs), 2)
+        by_id = {j["job_id"]: j for j in jobs}
+        self.assertEqual(by_id["ycombinator_77"]["company_name"], "Acme AI")
+        self.assertEqual(by_id["ycombinator_77"]["content"], "")  # mismatched props.job rejected
+        self.assertEqual(by_id["ycombinator_77"]["apply_url"], "https://www.ycombinator.com/companies/acme/jobs/77-fe")
+        self.assertEqual(by_id["ycombinator_77"]["date_source"], "yc_relative")
+        self.assertEqual((by_id["ycombinator_77"]["salary_min"], by_id["ycombinator_77"]["salary_max"]), (180000.0, 220000.0))
+        self.assertEqual(by_id["ycombinator_78"]["date_source"], "yc_relative")
+        self.assertTrue(by_id["ycombinator_78"]["posted_at"])
+        # Old job (>35 days) skipped during detail enrichment.
+        self.assertFalse(any("/jobs/78-old" in u for _, u, _ in http.calls))
 
 
 if __name__ == "__main__":
