@@ -292,24 +292,49 @@ def parse_to_iso(val: Any) -> str:
                 except ValueError:
                     continue
 
-        # Relative dates (e.g. Workday "Posted Today", "Posted Yesterday", "Posted 3 Days Ago")
+        # Relative dates (e.g. Workday "Posted Today", Paycom "9 months ago")
         # Open-ended buckets like "Posted 30+ Days Ago" carry no exact date — return "".
-        low = s.lower()
-        today_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        if re.fullmatch(r"(?:posted\s+)?(?:today|just\s+now)", low):
+        low = re.sub(r"\s+", " ", s.lower()).strip()
+        now_utc = datetime.now(timezone.utc)
+        today_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        if re.fullmatch(r"(?:posted\s+)?(?:today|just\s+now|just\s+posted)", low):
             return today_utc.isoformat()
+        if re.fullmatch(r"(?:posted\s+)?moments?\s+ago", low):
+            return now_utc.isoformat()
         if re.fullmatch(r"(?:posted\s+)?yesterday", low):
             return (today_utc - timedelta(days=1)).isoformat()
-        if re.match(r"^(?:posted\s+)?\d+\+\s+days?\s+ago$", low):
+        if re.fullmatch(r"(?:posted\s+)?\d+\+\s+(?:days?|weeks?|months?|years?)\s+ago", low):
             return ""
-        m_days = re.match(r"^(?:posted\s+)?(\d+)\s+days?\s+ago$", low)
-        if m_days:
-            return (today_utc - timedelta(days=int(m_days.group(1)))).isoformat()
-        m_hours = re.match(r"^(?:posted\s+)?(\d+)\s+hours?\s+ago$", low)
-        if m_hours:
-            return (datetime.now(timezone.utc) - timedelta(hours=int(m_hours.group(1)))).isoformat()
+        m_rel = re.fullmatch(r"(?:posted\s+)?(\d+|an?)\s+(minute|hour|day|week|month|year)s?\s+ago", low)
+        if m_rel:
+            qty_raw, unit = m_rel.group(1), m_rel.group(2)
+            qty = 1 if qty_raw in ("a", "an") else int(qty_raw)
+            if unit == "minute":
+                return (now_utc - timedelta(minutes=qty)).isoformat()
+            if unit == "hour":
+                return (now_utc - timedelta(hours=qty)).isoformat()
+            if unit == "day":
+                return (today_utc - timedelta(days=qty)).isoformat()
+            if unit == "week":
+                return (today_utc - timedelta(days=qty * 7)).isoformat()
+            if unit == "month":
+                return (today_utc - timedelta(days=qty * 30)).isoformat()
+            if unit == "year":
+                return (today_utc - timedelta(days=qty * 365)).isoformat()
 
         return s
+
+
+_RELATIVE_DATE_RE = re.compile(
+    r"^(?:posted\s+)?(?:today|just\s+now|just\s+posted|moments?\s+ago|yesterday"
+    r"|(?:\d+\+|\d+|an?)\s+(?:minute|hour|day|week|month|year)s?\s+ago)$",
+    re.I,
+)
+
+
+def _is_relative_date_text(raw: Any) -> bool:
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return bool(s and _RELATIVE_DATE_RE.fullmatch(s))
 
 
 def clean_html(raw_html: str) -> str:
@@ -801,6 +826,7 @@ _GARBAGE_COMPANY_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     r"|[0-9a-f]{6,}"
     r"|[a-z]{2,4}\d{3,}[a-z0-9]*"
+    r"|(?-i:(?=[0-9A-Z]{5}$)(?=(?:[A-Z]*\d){2})[0-9A-Z]{5})"
     r"|\d{5,})$",
     re.I,
 )
@@ -2863,9 +2889,10 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
     return (first_status or st or st_h), []
 
 
-# Boards that page through slow HTML or small JSON pages get a longer per-board limit.
+# Boards that page through slow HTML, small JSON pages, or per-job detail waves get a longer limit.
 # Each scraper stops at its own budget, a little under this limit, and keeps what it has.
-_PAGED_BOARD_PLATFORMS = frozenset({"avature", "fountain"})
+_PAGED_BOARD_PLATFORMS = frozenset({"avature", "fountain", "paycom"})
+_METADATA_ONLY_PLATFORMS = frozenset({"fountain"})
 _PAGED_BOARD_TIMEOUT = 60.0
 _PAGED_BOARD_BUDGET = 50.0
 _AVATURE_MAX_PAGES = 40
@@ -3892,6 +3919,7 @@ def _paycom_apply_detail(rec: Dict[str, Any], payload: Any) -> None:
             if gj.get("datePosted"):
                 rec["posted_at"] = parse_to_iso(gj["datePosted"])
                 rec["raw_timestamp"] = str(gj["datePosted"])
+                rec["date_source"] = "ats_api"
             if not rec.get("employment_type") and gj.get("employmentType"):
                 ev = gj["employmentType"]
                 rec["employment_type"] = str(ev[0] if isinstance(ev, list) and ev else ev)
@@ -3921,6 +3949,8 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
         if m_tk:
             token = m_tk.group(1).lower()
     company_name = token[:8].title()
+    fallback_company = company_name
+    fallback_is_garbage = _is_garbage_company_name(company_name)
     now_iso = datetime.now(timezone.utc).isoformat()
     extracted: List[Dict[str, Any]] = []
 
@@ -3938,6 +3968,7 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
             svc_url, auth_hdrs, client_code = sess
             if client_code and not _is_garbage_company_name(client_code):
                 company_name = client_code
+                fallback_is_garbage = False
             search_url = f"{svc_url}/api/ats/job-posting-previews/search"
             page_size = 100
             unique_previews: Dict[str, Dict[str, Any]] = {}
@@ -3982,6 +4013,8 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
                 loc = str(p.get("locations") or p.get("location") or "").strip()
                 rem_type = str(p.get("remoteType") or "").strip()
                 created = p.get("postedOn") or p.get("startDate") or ""
+                posted_iso = parse_to_iso(created)
+                date_src = "paycom_relative" if (posted_iso and _is_relative_date_text(created)) else ""
                 extracted.append({
                     "job_id": f"paycom_{token}_{jid}",
                     "platform": "paycom",
@@ -3995,28 +4028,58 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
                     "office": "Remote" if "remote" in rem_type.lower() else "",
                     "work_mode": rem_type,
                     "employment_type": p.get("positionType") or "",
-                    "posted_at": parse_to_iso(created),
+                    "posted_at": posted_iso,
+                    "date_source": date_src,
                     "updated_at": "",
                     "raw_timestamp": str(created),
-                    "content": clean_html(p.get("description", "")) if full_content else "",
+                    # Preview search returns ~153-char teasers; leave blank in full/enrich mode so detail fetches fill real JDs.
+                    "content": "" if full_content else clean_html(p.get("description", "")),
                     "extracted_at": now_iso,
                 })
             if extracted:
                 if full_content:
+                    deadline = time.monotonic() + min(_PAGED_BOARD_BUDGET, 42.0)
                     sem = asyncio.Semaphore(6)
 
                     async def _pc_detail(rec: Dict[str, Any]) -> None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.5:
+                            return
                         jid = rec["job_id"].rsplit("_", 1)[-1]
                         async with sem:
-                            d_st, d_data = await http.get_json(f"{svc_url}/api/ats/job-postings/{jid}", headers=auth_hdrs, max_retries=1)
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0.5:
+                                return
+                            try:
+                                d_st, d_data = await asyncio.wait_for(
+                                    http.get_json(f"{svc_url}/api/ats/job-postings/{jid}", headers=auth_hdrs, max_retries=1),
+                                    timeout=min(10.0, remaining),
+                                )
+                            except Exception:
+                                return
                         if d_st == 200 and isinstance(d_data, dict):
                             _paycom_apply_detail(rec, d_data)
 
-                    await asyncio.gather(*(_pc_detail(r) for r in extracted[:50]), return_exceptions=True)
-                if _is_garbage_company_name(extracted[0].get("company_name", "")):
+                    targets = extracted[:250]
+                    wave_size = 12
+                    for i in range(0, len(targets), wave_size):
+                        if time.monotonic() >= deadline - 0.5:
+                            break
+                        await asyncio.gather(*(_pc_detail(r) for r in targets[i:i + wave_size]), return_exceptions=True)
+                resolved_name = next(
+                    (
+                        str(r.get("company_name") or "").strip()
+                        for r in extracted
+                        if not _is_garbage_company_name(str(r.get("company_name") or ""))
+                    ),
+                    "",
+                )
+                if not resolved_name:
                     resolved_name = await _resolve_paycom_company_name(http, extracted[0].get("apply_url", ""), "")
-                    if resolved_name:
-                        for rec in extracted:
+                if resolved_name:
+                    for rec in extracted:
+                        cur_name = str(rec.get("company_name") or "").strip()
+                        if _is_garbage_company_name(cur_name) or (fallback_is_garbage and cur_name == fallback_company):
                             rec["company_name"] = resolved_name
                 return 200, extracted
 
@@ -6766,7 +6829,7 @@ async def fetch_jd_content_on_demand(
                         if d_st == 200 and isinstance(d_data, dict):
                             tmp: Dict[str, Any] = {"title": "", "location": ""}
                             _paycom_apply_detail(tmp, d_data)
-                            for mk in ("posted_at", "location", "salary", "department", "employment_type", "work_mode", "salary_min", "salary_max", "salary_currency", "salary_period"):
+                            for mk in ("company_name", "posted_at", "raw_timestamp", "date_source", "location", "salary", "department", "employment_type", "work_mode", "salary_min", "salary_max", "salary_currency", "salary_period"):
                                 if tmp.get(mk):
                                     meta[mk] = tmp[mk]
                             if len(str(tmp.get("content") or "")) > 50:
@@ -7748,6 +7811,39 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
     return pairs
 
 
+def _matches_job_filters(
+    job: Dict[str, Any],
+    *,
+    only_us: bool = False,
+    country: str = "us",
+    cutoff_dt: Optional[datetime] = None,
+    kw_clean: str = "",
+) -> bool:
+    """Return True if a job satisfies country, freshness, and keyword filters."""
+    is_us = bool(job.get("is_us"))
+    is_in = bool(job.get("is_india")) or is_india_location(job.get("location", ""), extra_text=job.get("title", ""))
+    if (only_us or country == "us") and not is_us:
+        return False
+    if country == "india" and not is_in:
+        return False
+    if country == "us_and_india" and not (is_us or is_in):
+        return False
+    if cutoff_dt and job.get("posted_at"):
+        try:
+            j_dt = datetime.fromisoformat(str(job["posted_at"]).replace("Z", "+00:00"))
+            if j_dt.tzinfo is None:
+                j_dt = j_dt.replace(tzinfo=timezone.utc)
+            if j_dt < cutoff_dt:
+                return False
+        except Exception:
+            pass
+    if kw_clean:
+        search_corpus = f"{job.get('title', '')} {job.get('department', '')} {job.get('location', '')}".lower()
+        if kw_clean not in search_corpus:
+            return False
+    return True
+
+
 async def run_extractor(
     targets: List[Tuple[str, str]],
     output_db: str,
@@ -7826,7 +7922,9 @@ async def run_extractor(
                     total_jobs_saved += len(to_write_jobs)
 
     # 3. Continuous worker pool with strict per-board timeout
-    board_telemetry: Dict[str, Dict[str, int]] = defaultdict(lambda: {'jobs': 0, 'jd_ok': 0, 'jd_fail': 0, 'desc_chars': 0})
+    board_telemetry: Dict[str, Dict[str, int]] = defaultdict(
+        lambda: {'jobs': 0, 'jd_ok': 0, 'jd_fail': 0, 'desc_chars': 0, 'dropped_post_detail': 0}
+    )
     async with AsyncHTTPClient(concurrency=concurrency, per_host_concurrency=15, min_host_interval=0.03, timeout=12.0) as http:
         db_task = asyncio.create_task(db_writer())
 
@@ -7857,31 +7955,10 @@ async def run_extractor(
                 if status_code == 200:
                     boards_with_200 += 1
 
-                valid_comp_jobs = []
-                for j in comp_jobs:
-                    # Country location filtering
-                    is_us = bool(j.get("is_us"))
-                    is_in = bool(j.get("is_india")) or is_india_location(j.get("location", ""), extra_text=j.get("title", ""))
-                    if (only_us or country == "us") and not is_us:
-                        continue
-                    elif country == "india" and not is_in:
-                        continue
-                    elif country == "us_and_india" and not (is_us or is_in):
-                        continue
-                    if cutoff_dt and j.get("posted_at"):
-                        try:
-                            j_dt = datetime.fromisoformat(j["posted_at"].replace("Z", "+00:00"))
-                            if j_dt < cutoff_dt:
-                                continue
-                        except Exception:
-                            pass
-                    if kw_clean:
-                        search_corpus = f"{j.get('title', '')} {j.get('department', '')} {j.get('location', '')}".lower()
-                        if kw_clean not in search_corpus:
-                            continue
-                    valid_comp_jobs.append(j)
-                    if j.get("posted_at"):
-                        jobs_with_post_time += 1
+                valid_comp_jobs = [
+                    j for j in comp_jobs
+                    if _matches_job_filters(j, only_us=only_us, country=country, cutoff_dt=cutoff_dt, kw_clean=kw_clean)
+                ]
 
                 if enable_enrichment and valid_comp_jobs:
                     # Throttle Workday gently to avoid 429 bursts; pass company_slug for short Workable URLs.
@@ -7889,7 +7966,7 @@ async def run_extractor(
                     detail_sem = asyncio.Semaphore(sem_size)
                     async def _fill_jd(job_item: Dict[str, Any], req_timeout: float = 12.0):
                         has_desc = len(str(job_item.get("content") or job_item.get("description") or "")) >= 50
-                        needs_exact_date = (not job_item.get("posted_at")) or job_item.get("date_source") == "workday_relative"
+                        needs_exact_date = (not job_item.get("posted_at")) or job_item.get("date_source") in ("workday_relative", "paycom_relative")
                         if not has_desc or needs_exact_date:
                             async with detail_sem:
                                 try:
@@ -7905,6 +7982,8 @@ async def run_extractor(
                                     jd_txt, extra_meta = "", {}
                             if jd_txt and not has_desc:
                                 job_item["content"] = clean_html(jd_txt)
+                            if extra_meta.get("company_name") and not _is_garbage_company_name(str(extra_meta["company_name"])) and _is_garbage_company_name(str(job_item.get("company_name") or "")):
+                                job_item["company_name"] = str(extra_meta["company_name"]).strip()
                             if extra_meta.get("posted_at") and needs_exact_date:
                                 job_item["posted_at"] = extra_meta["posted_at"]
                                 if extra_meta.get("raw_timestamp"):
@@ -7930,7 +8009,13 @@ async def run_extractor(
                         detail_sem = asyncio.Semaphore(2)
                         await asyncio.sleep(1.0)
                         await asyncio.gather(*(_fill_jd(j, req_timeout=18.0) for j in missing_jds), return_exceptions=True)
+                    before_refilter = len(valid_comp_jobs)
+                    valid_comp_jobs = [
+                        j for j in valid_comp_jobs
+                        if _matches_job_filters(j, only_us=only_us, country=country, cutoff_dt=cutoff_dt, kw_clean=kw_clean)
+                    ]
                     bt = board_telemetry[platform]
+                    bt["dropped_post_detail"] += before_refilter - len(valid_comp_jobs)
                     for j in valid_comp_jobs:
                         bt["jobs"] += 1
                         clen = len(str(j.get("content") or j.get("description") or ""))
@@ -7939,6 +8024,8 @@ async def run_extractor(
                             bt["desc_chars"] += clen
                         else:
                             bt["jd_fail"] += 1
+
+                jobs_with_post_time += sum(1 for j in valid_comp_jobs if j.get("posted_at"))
 
                 if len(comp_jobs) > 0:
                     boards_with_jobs += 1
@@ -7971,13 +8058,21 @@ async def run_extractor(
     print(f"Total Boards Returning HTTP 200: {boards_with_200:,} / {total_companies:,} ({((boards_with_200 / max(1, total_companies)) * 100):.1f}%)", flush=True)
     print(f"Total live jobs in '{output_db}': {total_jobs_saved:,}", flush=True)
     if board_telemetry:
+        total_dropped_pd = sum(bt["dropped_post_detail"] for bt in board_telemetry.values())
         print("\n=== Per-Board JD Fetch Telemetry ===", flush=True)
-        for plat, bt in sorted(board_telemetry.items(), key=lambda kv: -kv[1]["jobs"]):
+        for plat, bt in sorted(board_telemetry.items(), key=lambda kv: (-kv[1]["jobs"], -kv[1]["dropped_post_detail"])):
             tot_j = max(1, bt["jobs"])
             rate = bt["jd_ok"] * 100.0 / tot_j
             avg_c = bt["desc_chars"] // max(1, bt["jd_ok"])
-            warn = "  [WARNING: <50% JD FETCH!]" if bt["jobs"] >= 20 and rate < 50.0 else ""
-            print(f"  {plat:16s} | jobs={bt['jobs']:6,d} | jd_ok={bt['jd_ok']:6,d} ({rate:5.1f}%) | avg_chars={avg_c:5,d}{warn}", flush=True)
+            if plat in _METADATA_ONLY_PLATFORMS:
+                note = "  [metadata-only feed: no public JD]"
+            elif bt["jobs"] >= 20 and rate < 50.0:
+                note = "  [WARNING: <50% JD FETCH!]"
+            else:
+                note = ""
+            drop_col = f" | dropped_old_post_detail={bt['dropped_post_detail']:,d}" if bt["dropped_post_detail"] else ""
+            print(f"  {plat:16s} | jobs={bt['jobs']:6,d} | jd_ok={bt['jd_ok']:6,d} ({rate:5.1f}%) | avg_chars={avg_c:5,d}{drop_col}{note}", flush=True)
+        print(f"Total dropped_old_post_detail: {total_dropped_pd:,d}", flush=True)
     if export_csv:
         export_sqlite_to_csv(output_db, export_csv, only_us=only_us, country=country)
 
@@ -8038,27 +8133,10 @@ def main():
                 cutoff_dt = datetime.now(timezone.utc) - timedelta(days=args.days) if args.days > 0 else None
                 kw = args.keyword.lower().strip()
 
-                for j in jobs:
-                    is_us = bool(j.get("is_us"))
-                    is_in = bool(j.get("is_india")) or is_india_location(j.get("location", ""), extra_text=j.get("title", ""))
-                    if (args.only_us or target_country == "us") and not is_us:
-                        continue
-                    elif target_country == "india" and not is_in:
-                        continue
-                    elif target_country == "us_and_india" and not (is_us or is_in):
-                        continue
-                    if cutoff_dt and j.get("posted_at"):
-                        try:
-                            j_dt = datetime.fromisoformat(j["posted_at"].replace("Z", "+00:00"))
-                            if j_dt < cutoff_dt:
-                                continue
-                        except Exception:
-                            pass
-                    if kw:
-                        sc = f"{j.get('title', '')} {j.get('department', '')} {j.get('location', '')}".lower()
-                        if kw not in sc:
-                            continue
-                    filtered.append(j)
+                filtered = [
+                    j for j in jobs
+                    if _matches_job_filters(j, only_us=args.only_us, country=target_country, cutoff_dt=cutoff_dt, kw_clean=kw)
+                ]
 
                 print(f"\nBoard HTTP Status: {status} (200 = Board Exists & Active)")
                 print(f"Extracted {len(filtered)} matching live jobs for {platform.upper()}:{args.slug}")

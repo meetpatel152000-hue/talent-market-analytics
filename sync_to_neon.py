@@ -13,8 +13,18 @@ from hashlib import sha256
 import json
 import os
 import sqlite3
+import time
 import uuid
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+CONNECT_KWARGS: dict[str, Any] = {
+    "connect_timeout": 15,
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 5,
+}
+MAX_DB_RETRIES = 3
 
 
 PUBLIC_JOBS_COLUMNS = (
@@ -536,6 +546,79 @@ def plan_shards(incoming_ids, owners, stats):
     return assignments, new_counts
 
 
+def _connect_project(psycopg_mod: Any, url: str, dict_row: Any) -> Any:
+    return psycopg_mod.connect(url, row_factory=dict_row, **CONNECT_KWARGS)
+
+
+def _is_transient_db_error(exc: BaseException, psycopg_mod: Any) -> bool:
+    if isinstance(exc, RuntimeError):
+        return False
+    transient_types = tuple(
+        t for t in (
+            getattr(psycopg_mod, "OperationalError", None),
+            getattr(psycopg_mod, "InterfaceError", None),
+            OSError,
+        )
+        if t is not None
+    )
+    return isinstance(exc, transient_types)
+
+
+def _safe_close(connection: Any) -> None:
+    try:
+        connection.close()
+    except Exception:
+        pass
+
+
+def _run_project_tx(
+    project: int,
+    targets: dict[int, Any],
+    reconnect_fn: Callable[[int], Any],
+    fn: Callable[[Any], Any],
+    psycopg_mod: Any,
+    *,
+    max_attempts: int = MAX_DB_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn(targets[project])
+        except Exception as exc:
+            if not _is_transient_db_error(exc, psycopg_mod) or attempt == max_attempts:
+                raise
+            print(
+                json.dumps({
+                    "event": "db_reconnect",
+                    "project": project,
+                    "attempt": attempt,
+                    "error": type(exc).__name__,
+                }),
+                flush=True,
+            )
+            sleep_fn(2.0 * attempt)
+            targets[project] = reconnect_fn(project)
+
+
+def _safe_fail_run(targets: dict[int, Any], started: set[int], run_id: str) -> None:
+    for project in started:
+        connection = targets.get(project)
+        if connection is None or getattr(connection, "closed", False):
+            continue
+        try:
+            connection.rollback()
+        except Exception:
+            continue
+        try:
+            connection.execute(
+                "UPDATE public.ats_ingest_runs SET status='failed', finished_at=now() WHERE run_id=%s",
+                (run_id,),
+            )
+            connection.commit()
+        except Exception:
+            pass
+
+
 def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
     """Ingest only into the dedicated jobs projects and verify every committed row."""
     import psycopg
@@ -557,139 +640,154 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
         identities.add(identity)
 
     run_id = (os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())) + ":" + os.getenv("GITHUB_RUN_ATTEMPT", "1")
-    with ExitStack() as stack:
-        source = stack.enter_context(sqlite3.connect(db))
-        source.row_factory = sqlite3.Row
-        targets = {}
-        stats = {}
-        owners = {}
-        incoming = [
-            f"{source_project}:{text(row['platform']).lower() or 'direct'}:{text(row['job_id'])}"
-            for row in source.execute("SELECT platform, job_id FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
-        ]
-        if not incoming:
-            raise RuntimeError("Harvest contains zero US jobs; review board coverage before publishing")
-        incoming_set = set(incoming)
-        if len(incoming_set) != len(incoming):
-            raise RuntimeError("Harvest contains duplicate normalized posting IDs")
+    targets: dict[int, Any] = {}
 
-        for project, url in urls.items():
-            connection = stack.enter_context(psycopg.connect(url, row_factory=dict_row, connect_timeout=15))
-            targets[project] = connection
-            require_jobs_database(connection)
-            tables = connection.execute(
-                "SELECT to_regclass('public.jobs') IS NOT NULL AS jobs, "
-                "to_regclass('public.ats_ingest_runs') IS NOT NULL AS ledger, "
-                "to_regclass('public.job_catalog') IS NOT NULL AS catalog"
-            ).fetchone()
-            if not tables["jobs"] or not tables["ledger"] or tables["catalog"]:
-                raise RuntimeError(f"Project {project} is not an initialized dedicated ATS jobs database")
-            assignment = connection.execute(
-                "SELECT project_number, writer_namespace FROM public.job_project_identity"
-            ).fetchall()
-            if assignment != [{"project_number": project, "writer_namespace": "ats"}]:
-                raise RuntimeError(f"Project credential {project} does not match its declared ATS project identity")
-            stats[project] = dict(connection.execute(
-                "SELECT count(*) AS rows, pg_database_size(current_database()) AS bytes FROM public.jobs"
-            ).fetchone())
-            for row in connection.execute("SELECT id FROM public.jobs"):
-                job_id = row["id"]
-                if job_id in incoming_set and owners.setdefault(job_id, project) != project:
-                    raise RuntimeError("A posting already exists in multiple ATS projects; reconcile before ingesting")
-            connection.commit()
+    def _reconnect(project: int) -> Any:
+        old = targets.get(project)
+        if old is not None:
+            _safe_close(old)
+        conn = _connect_project(psycopg, urls[project], dict_row)
+        require_jobs_database(conn)
+        conn.commit()
+        return conn
 
-        assignments, new_counts = plan_shards(incoming, owners, stats)
-        planned = dict.fromkeys(ATS_PROJECTS, 0)
-        for project in assignments.values():
-            planned[project] += 1
-        written = dict.fromkeys(ATS_PROJECTS, 0)
-        started = set()
-        try:
-            for project, connection in targets.items():
-                connection.execute(
-                    """INSERT INTO public.ats_ingest_runs (run_id, project_number, planned_rows, new_rows, status)
-                       VALUES (%s,%s,%s,%s,'running')
-                       ON CONFLICT (run_id) DO UPDATE SET started_at=now(), finished_at=NULL,
-                       planned_rows=EXCLUDED.planned_rows, new_rows=EXCLUDED.new_rows,
-                       written_rows=0, status='running'""",
-                    (run_id, project, planned[project], new_counts[project]),
-                )
-                connection.commit()
-                started.add(project)
+    try:
+        with ExitStack() as stack:
+            source = stack.enter_context(sqlite3.connect(db))
+            source.row_factory = sqlite3.Row
+            stats = {}
+            owners = {}
+            incoming = [
+                f"{source_project}:{text(row['platform']).lower() or 'direct'}:{text(row['job_id'])}"
+                for row in source.execute("SELECT platform, job_id FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
+            ]
+            if not incoming:
+                raise RuntimeError("Harvest contains zero US jobs; review board coverage before publishing")
+            incoming_set = set(incoming)
+            if len(incoming_set) != len(incoming):
+                raise RuntimeError("Harvest contains duplicate normalized posting IDs")
 
-            cursor = source.execute("SELECT * FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
-            while raw_rows := cursor.fetchmany(batch_size):
-                groups = {project: [] for project in ATS_PROJECTS}
-                for row in raw_rows:
-                    job = transform_public_job(dict(row), source_project)
-                    groups[assignments[job["id"]]].append(job)
-                for project, rows in groups.items():
-                    if not rows:
-                        continue
-                    connection = targets[project]
-                    db_bytes = connection.execute(
-                        "SELECT pg_database_size(current_database()) AS bytes"
-                    ).fetchone()["bytes"]
-                    if db_bytes >= ATS_HARD_BYTES:
-                        raise RuntimeError(f"Project {project} reached its hard storage limit; replay the saved harvest")
-                    bulk_upsert_public_jobs(connection, rows)
-                    confirmed = connection.execute(
-                        "SELECT count(*) AS n FROM public.jobs WHERE id=ANY(%s)",
-                        ([row["id"] for row in rows],),
-                    ).fetchone()["n"]
-                    if confirmed != len(rows):
-                        raise RuntimeError(f"Project {project}: only {confirmed}/{len(rows)} rows verified")
-                    connection.execute(
-                        "UPDATE public.ats_ingest_runs SET written_rows=written_rows+%s WHERE run_id=%s",
-                        (confirmed, run_id),
-                    )
-                    connection.commit()
-                    written[project] += confirmed
-                print(json.dumps({"processed": sum(written.values()), "expected": len(incoming)}), flush=True)
-
-            if written != planned:
-                raise RuntimeError("Written counts differ from planned posting counts")
-            report = {}
-            for project, connection in targets.items():
-                metrics = dict(connection.execute(
-                    """SELECT count(*) AS rows, pg_database_size(current_database()) AS bytes,
-                       count(*) FILTER (WHERE status='active' AND posted_at BETWEEN now()-interval '24 hours' AND now()) AS posted_24h,
-                       count(*) FILTER (WHERE status='active' AND created_at BETWEEN now()-interval '24 hours' AND now()) AS found_24h
-                       FROM public.jobs"""
+            for project, url in urls.items():
+                connection = _connect_project(psycopg, url, dict_row)
+                targets[project] = connection
+                require_jobs_database(connection)
+                tables = connection.execute(
+                    "SELECT to_regclass('public.jobs') IS NOT NULL AS jobs, "
+                    "to_regclass('public.ats_ingest_runs') IS NOT NULL AS ledger, "
+                    "to_regclass('public.job_catalog') IS NOT NULL AS catalog"
+                ).fetchone()
+                if not tables["jobs"] or not tables["ledger"] or tables["catalog"]:
+                    raise RuntimeError(f"Project {project} is not an initialized dedicated ATS jobs database")
+                assignment = connection.execute(
+                    "SELECT project_number, writer_namespace FROM public.job_project_identity"
+                ).fetchall()
+                if assignment != [{"project_number": project, "writer_namespace": "ats"}]:
+                    raise RuntimeError(f"Project credential {project} does not match its declared ATS project identity")
+                stats[project] = dict(connection.execute(
+                    "SELECT count(*) AS rows, pg_database_size(current_database()) AS bytes FROM public.jobs"
                 ).fetchone())
-                if metrics["bytes"] >= ATS_HARD_BYTES:
-                    raise RuntimeError(f"Project {project} crossed its hard storage limit")
-                connection.execute(
-                    """UPDATE public.ats_ingest_runs SET status='complete', finished_at=now(),
-                       database_bytes=%s, active_recent_posted=%s, active_recent_found=%s WHERE run_id=%s""",
-                    (metrics["bytes"], metrics["posted_24h"], metrics["found_24h"], run_id),
-                )
+                for row in connection.execute("SELECT id FROM public.jobs"):
+                    job_id = row["id"]
+                    if job_id in incoming_set and owners.setdefault(job_id, project) != project:
+                        raise RuntimeError("A posting already exists in multiple ATS projects; reconcile before ingesting")
                 connection.commit()
-                report[str(project)] = {**metrics, "written": written[project], "new": new_counts[project]}
-        except Exception:
-            for project in started:
-                connection = targets[project]
-                try:
-                    connection.rollback()
-                    connection.execute(
-                        "UPDATE public.ats_ingest_runs SET status='failed', finished_at=now() WHERE run_id=%s",
-                        (run_id,),
-                    )
-                    connection.commit()
-                except Exception:
-                    connection.rollback()
-            raise
-        print(json.dumps({"run_id": run_id, "verified": sum(written.values()), "projects": report}), flush=True)
-        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
-            with open(summary, "a", encoding="utf-8") as handle:
-                handle.write(f"\n### Verified ATS database publication — {run_id}\n\n")
-                handle.write("| Project | Written | New | Total rows | MB | Posted 24h | Found 24h |\n|---|---:|---:|---:|---:|---:|---:|\n")
-                for project, row in report.items():
-                    handle.write(f"| {project} | {row['written']} | {row['new']} | {row['rows']} | {row['bytes']/1e6:.1f} | {row['posted_24h']} | {row['found_24h']} |\n")
-                if all(row["rows"] >= ATS_MAX_ROWS * 0.8 or row["bytes"] >= ATS_SOFT_BYTES * 0.8 for row in report.values()):
-                    handle.write("\n**Capacity warning:** all dedicated projects are approaching their storage budgets. Review archival before the next large harvest.\n")
-                    print("::warning::All ATS projects approaching publication budgets")
-        return 0
+
+            assignments, new_counts = plan_shards(incoming, owners, stats)
+            planned = dict.fromkeys(ATS_PROJECTS, 0)
+            for project in assignments.values():
+                planned[project] += 1
+            written = dict.fromkeys(ATS_PROJECTS, 0)
+            started: set[int] = set()
+            try:
+                for project in list(targets.keys()):
+                    def _mark_started(connection: Any, p: int = project) -> None:
+                        connection.execute(
+                            """INSERT INTO public.ats_ingest_runs (run_id, project_number, planned_rows, new_rows, status)
+                               VALUES (%s,%s,%s,%s,'running')
+                               ON CONFLICT (run_id) DO UPDATE SET started_at=now(), finished_at=NULL,
+                               planned_rows=EXCLUDED.planned_rows, new_rows=EXCLUDED.new_rows,
+                               written_rows=0, status='running'""",
+                            (run_id, p, planned[p], new_counts[p]),
+                        )
+                        connection.commit()
+                    _run_project_tx(project, targets, _reconnect, _mark_started, psycopg)
+                    started.add(project)
+
+                cursor = source.execute("SELECT * FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
+                while raw_rows := cursor.fetchmany(batch_size):
+                    groups = {project: [] for project in ATS_PROJECTS}
+                    for row in raw_rows:
+                        job = transform_public_job(dict(row), source_project)
+                        groups[assignments[job["id"]]].append(job)
+                    for project, rows in groups.items():
+                        if not rows:
+                            continue
+                        base_written = written[project]
+
+                        def _upsert_batch(connection: Any, p: int = project, batch_rows: list[dict[str, Any]] = rows, base: int = base_written) -> int:
+                            db_bytes = connection.execute(
+                                "SELECT pg_database_size(current_database()) AS bytes"
+                            ).fetchone()["bytes"]
+                            if db_bytes >= ATS_HARD_BYTES:
+                                raise RuntimeError(f"Project {p} reached its hard storage limit; replay the saved harvest")
+                            bulk_upsert_public_jobs(connection, batch_rows)
+                            confirmed = connection.execute(
+                                "SELECT count(*) AS n FROM public.jobs WHERE id=ANY(%s)",
+                                ([row["id"] for row in batch_rows],),
+                            ).fetchone()["n"]
+                            if confirmed != len(batch_rows):
+                                raise RuntimeError(f"Project {p}: only {confirmed}/{len(batch_rows)} rows verified")
+                            connection.execute(
+                                "UPDATE public.ats_ingest_runs SET written_rows=%s WHERE run_id=%s",
+                                (base + confirmed, run_id),
+                            )
+                            connection.commit()
+                            return confirmed
+
+                        confirmed = _run_project_tx(project, targets, _reconnect, _upsert_batch, psycopg)
+                        written[project] += confirmed
+                    print(json.dumps({"processed": sum(written.values()), "expected": len(incoming)}), flush=True)
+
+                if written != planned:
+                    raise RuntimeError("Written counts differ from planned posting counts")
+                report = {}
+                for project in list(targets.keys()):
+                    def _finalize(connection: Any, p: int = project) -> dict[str, Any]:
+                        metrics = dict(connection.execute(
+                            """SELECT count(*) AS rows, pg_database_size(current_database()) AS bytes,
+                               count(*) FILTER (WHERE status='active' AND posted_at BETWEEN now()-interval '24 hours' AND now()) AS posted_24h,
+                               count(*) FILTER (WHERE status='active' AND created_at BETWEEN now()-interval '24 hours' AND now()) AS found_24h
+                               FROM public.jobs"""
+                        ).fetchone())
+                        if metrics["bytes"] >= ATS_HARD_BYTES:
+                            raise RuntimeError(f"Project {p} crossed its hard storage limit")
+                        connection.execute(
+                            """UPDATE public.ats_ingest_runs SET status='complete', finished_at=now(),
+                               database_bytes=%s, active_recent_posted=%s, active_recent_found=%s WHERE run_id=%s""",
+                            (metrics["bytes"], metrics["posted_24h"], metrics["found_24h"], run_id),
+                        )
+                        connection.commit()
+                        return metrics
+
+                    metrics = _run_project_tx(project, targets, _reconnect, _finalize, psycopg)
+                    report[str(project)] = {**metrics, "written": written[project], "new": new_counts[project]}
+            except Exception:
+                _safe_fail_run(targets, started, run_id)
+                raise
+    finally:
+        for connection in targets.values():
+            _safe_close(connection)
+    print(json.dumps({"run_id": run_id, "verified": sum(written.values()), "projects": report}), flush=True)
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"\n### Verified ATS database publication — {run_id}\n\n")
+            handle.write("| Project | Written | New | Total rows | MB | Posted 24h | Found 24h |\n|---|---:|---:|---:|---:|---:|---:|\n")
+            for project, row in report.items():
+                handle.write(f"| {project} | {row['written']} | {row['new']} | {row['rows']} | {row['bytes']/1e6:.1f} | {row['posted_24h']} | {row['found_24h']} |\n")
+            if all(row["rows"] >= ATS_MAX_ROWS * 0.8 or row["bytes"] >= ATS_SOFT_BYTES * 0.8 for row in report.values()):
+                handle.write("\n**Capacity warning:** all dedicated projects are approaching their storage budgets. Review archival before the next large harvest.\n")
+                print("::warning::All ATS projects approaching publication budgets")
+    return 0
 
 
 def main() -> int:

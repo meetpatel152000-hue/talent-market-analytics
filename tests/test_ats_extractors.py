@@ -594,5 +594,164 @@ class TestATSExtractors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jobs, [])
 
 
+class TestSyncReliabilityFixes(unittest.IsolatedAsyncioTestCase):
+    def test_parse_to_iso_extended_relative_dates(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        for text, expected_min_days in [
+            ("9 months ago", 265),
+            ("3 weeks ago", 20),
+            ("1 year ago", 360),
+            ("a month ago", 29),
+            ("an hour ago", 0),
+            ("2 minutes ago", 0),
+        ]:
+            iso = elj.parse_to_iso(text)
+            dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            self.assertGreaterEqual((now - dt).days, expected_min_days, f"{text} -> {iso}")
+            self.assertTrue(elj._is_relative_date_text(text), text)
+        self.assertEqual(elj.parse_to_iso("6+ months ago"), "")
+        self.assertEqual(elj.parse_to_iso("3+ weeks ago"), "")
+        self.assertFalse(elj._is_relative_date_text("2026-12-20"))
+
+    def test_garbage_company_catches_paycom_codes_without_false_positives(self):
+        for code in ("0U858", "12D78", "0UD61", "18S59", "A12B3"):
+            self.assertTrue(elj._is_garbage_company_name(code), code)
+        for legit in ("3Com", "C3AI", "Web3", "7Up", "G4S", "B2B", "Boeing", "ACME"):
+            self.assertFalse(elj._is_garbage_company_name(legit), legit)
+
+    async def test_paycom_propagates_name_fetches_past_50_and_drops_teasers(self):
+        jwt = _make_jwt({"clientcode": "0U858"})
+        cfg = json.dumps({"sessionJWT": jwt, "libConfig": json.dumps({"atsPortalMantleServiceUrl": "https://portal-applicant-tracking.us.paycomonline.net", "locale": "en-US"})})
+        portal_html = f"var configsFromHost = {cfg}; var Mountable = 1;"
+        previews = [
+            {
+                "jobId": i,
+                "jobTitle": f"Role {i}",
+                "locations": "St. Louis, MO",
+                "postedOn": "9 months ago" if i == 64 else "",
+                "description": "Truncated teaser snippet that is definitely over fifty chars long...",
+            }
+            for i in range(1, 66)
+        ]
+
+        def route(method, url, data):
+            if "career-page" in url:
+                return (200, portal_html, {})
+            if "/api/ats/job-posting-previews/search" in url and method == "POST":
+                return (200, {"jobPostingPreviews": previews, "jobPostingPreviewsCount": 65}, {})
+            if "/api/ats/job-postings/" in url:
+                jid = int(url.rsplit("/", 1)[-1])
+                if jid == 63:
+                    return (500, None, {})
+                return (200, {"jobPosting": {
+                    "description": f"<p>Full detail body for job {jid} with complete requirements.</p>",
+                    "location": "St. Louis, MO",
+                    "googleJobJson": json.dumps({
+                        "hiringOrganization": {"name": "WARRENTON OIL GROUP"},
+                        "datePosted": "2026-12-24",
+                    }),
+                }}, {})
+            return None
+
+        st, jobs = await elj.extract_paycom(
+            FakeHTTP([route]),
+            "https://www.paycomonline.net/v4/ats/web.php/portal/d0ddb53fd1ee537645c66d835e79db15/career-page",
+            True,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(jobs), 65)
+        by_id = {int(j["job_id"].rsplit("_", 1)[-1]): j for j in jobs}
+        self.assertTrue(all(j["company_name"] == "WARRENTON OIL GROUP" for j in jobs))
+        self.assertIn("Full detail body for job 60", by_id[60]["content"])
+        self.assertEqual(by_id[60]["date_source"], "ats_api")
+        self.assertEqual(by_id[63]["content"], "")
+        self.assertEqual(by_id[64]["date_source"], "ats_api")
+
+    async def test_paycom_marks_relative_date_when_detail_has_no_exact_date(self):
+        jwt = _make_jwt({"clientcode": "0U858"})
+        cfg = json.dumps({"sessionJWT": jwt, "libConfig": json.dumps({"atsPortalMantleServiceUrl": "https://portal-applicant-tracking.us.paycomonline.net", "locale": "en-US"})})
+        portal_html = f"var configsFromHost = {cfg}; var Mountable = 1;"
+
+        def route(method, url, data):
+            if "career-page" in url:
+                return (200, portal_html, {})
+            if "/api/ats/job-posting-previews/search" in url and method == "POST":
+                return (200, {"jobPostingPreviews": [{"jobId": 1, "jobTitle": "Clerk", "locations": "Dallas, TX", "postedOn": "9 months ago"}], "jobPostingPreviewsCount": 1}, {})
+            if "/api/ats/job-postings/1" in url:
+                return (500, None, {})
+            return (200, '<script type="application/ld+json">{"@type":"JobPosting","hiringOrganization":{"name":"Real Co"}}</script>', {})
+
+        st, jobs = await elj.extract_paycom(
+            FakeHTTP([route]),
+            "https://www.paycomonline.net/v4/ats/web.php/portal/d0ddb53fd1ee537645c66d835e79db15/career-page",
+            True,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(jobs[0]["company_name"], "Real Co")
+        self.assertEqual(jobs[0]["date_source"], "paycom_relative")
+        self.assertTrue(jobs[0]["posted_at"].startswith("2026-0"))
+
+    async def test_run_extractor_refilters_post_detail_and_labels_fountain(self):
+        import io
+        import sqlite3
+        import tempfile
+        from contextlib import redirect_stdout
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        old_date = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
+        fresh_date = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+
+        async def fake_jazzhr(http, slug, full_content):
+            return 200, [
+                {"job_id": "j_old", "platform": "jazzhr", "company_name": "Acme", "company_slug": slug, "title": "Old Role", "location": "Austin, TX", "is_us": 1, "apply_url": "https://acme.applytojob.com/apply/jobs/details/old", "posted_at": "", "content": ""},
+                {"job_id": "j_fresh", "platform": "jazzhr", "company_name": "Acme", "company_slug": slug, "title": "Fresh Role", "location": "Austin, TX", "is_us": 1, "apply_url": "https://acme.applytojob.com/apply/jobs/details/fresh", "posted_at": "", "content": ""},
+                {"job_id": "j_nonus", "platform": "jazzhr", "company_name": "Acme", "company_slug": slug, "title": "Berlin Role", "location": "", "is_us": 1, "apply_url": "https://acme.applytojob.com/apply/jobs/details/de", "posted_at": "", "content": ""},
+            ]
+
+        async def fake_fountain(http, slug, full_content):
+            return 200, [
+                {"job_id": f"f_{i}", "platform": "fountain", "company_name": "Bojangles", "company_slug": slug, "title": f"Crew {i}", "location": "NC", "is_us": 1, "apply_url": f"https://web.fountain.com/c/b/b/US/j-{i}", "posted_at": "", "content": ""}
+                for i in range(25)
+            ]
+
+        async def fake_fetch_jd(http, platform, url, company_slug=""):
+            if url.endswith("/old"):
+                return "Old full job description text longer than fifty characters.", {"posted_at": f"{old_date}T00:00:00+00:00", "date_source": "json_ld"}
+            if url.endswith("/fresh"):
+                return "Fresh full job description text longer than fifty characters.", {"posted_at": f"{fresh_date}T00:00:00+00:00", "date_source": "json_ld"}
+            if url.endswith("/de"):
+                return "German job description text longer than fifty characters.", {"posted_at": f"{fresh_date}T00:00:00+00:00", "location": "Berlin, Germany"}
+            return "", {}
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            buf = io.StringIO()
+            with mock.patch.dict(elj.PLATFORM_HANDLERS, {"jazzhr": fake_jazzhr, "fountain": fake_fountain}), \
+                 mock.patch.object(elj, "fetch_jd_content_on_demand", fake_fetch_jd), \
+                 redirect_stdout(buf):
+                await elj.run_extractor(
+                    targets=[("jazzhr", "acme"), ("fountain", "bojangles")],
+                    output_db=tmp.name,
+                    concurrency=4,
+                    only_us=True,
+                    country="us",
+                    days=3,
+                    enable_enrichment=True,
+                    keep_content_mode="full",
+                )
+            out = buf.getvalue()
+            conn = sqlite3.connect(tmp.name)
+            ids = {r[0] for r in conn.execute("SELECT job_id FROM live_jobs").fetchall()}
+            conn.close()
+        self.assertIn("j_fresh", ids)
+        self.assertNotIn("j_old", ids)
+        self.assertNotIn("j_nonus", ids)
+        self.assertIn("dropped_old_post_detail=2", out)
+        self.assertIn("Total dropped_old_post_detail: 2", out)
+        self.assertIn("[metadata-only feed: no public JD]", out)
+        self.assertNotIn("[WARNING: <50% JD FETCH!]", out)
+
+
 if __name__ == "__main__":
     unittest.main()
