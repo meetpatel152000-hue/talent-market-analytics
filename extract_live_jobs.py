@@ -7811,6 +7811,20 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
     return pairs
 
 
+_SINGLE_SOURCE_TIMEOUTS: Dict[str, float] = {
+    "remoteok": 60.0,
+    "weworkremotely": 90.0,
+    "bending_spoons": 60.0,
+    "tiktok": 180.0,
+    "bytedance": 180.0,
+    "shopify": 300.0,
+    "apple": 600.0,
+    "google": 600.0,
+    "amazon": 600.0,
+    "ycombinator": 1200.0,
+}
+
+
 def _matches_job_filters(
     job: Dict[str, Any],
     *,
@@ -7941,8 +7955,12 @@ async def run_extractor(
                 status_code, comp_jobs = 0, []
                 if handler:
                     try:
-                        board_timeout = 120.0 if platform in _SINGLE_SOURCE_PLATFORMS else (
-                            _PAGED_BOARD_TIMEOUT if platform in _PAGED_BOARD_PLATFORMS else 16.0)
+                        if platform in _SINGLE_SOURCE_PLATFORMS:
+                            board_timeout = _SINGLE_SOURCE_TIMEOUTS.get(platform, 180.0)
+                        elif platform in _PAGED_BOARD_PLATFORMS:
+                            board_timeout = _PAGED_BOARD_TIMEOUT
+                        else:
+                            board_timeout = 16.0
                         res = await asyncio.wait_for(handler(http, slug, fetch_content), timeout=board_timeout)
                         if isinstance(res, tuple):
                             status_code, comp_jobs = res
@@ -7961,61 +7979,65 @@ async def run_extractor(
                 ]
 
                 if enable_enrichment and valid_comp_jobs:
-                    # Throttle Workday gently to avoid 429 bursts; pass company_slug for short Workable URLs.
-                    sem_size = 2 if platform == "workday" else 6
-                    detail_sem = asyncio.Semaphore(sem_size)
-                    async def _fill_jd(job_item: Dict[str, Any], req_timeout: float = 12.0):
-                        has_desc = len(str(job_item.get("content") or job_item.get("description") or "")) >= 50
-                        needs_exact_date = (not job_item.get("posted_at")) or job_item.get("date_source") in ("workday_relative", "paycom_relative")
-                        if not has_desc or needs_exact_date:
-                            async with detail_sem:
-                                try:
-                                    jd_txt, extra_meta = await asyncio.wait_for(
-                                        fetch_jd_content_on_demand(
-                                            http, platform,
-                                            job_item.get("apply_url") or "",
-                                            company_slug=job_item.get("company_slug") or "",
-                                        ),
-                                        timeout=req_timeout,
-                                    )
-                                except Exception:
-                                    jd_txt, extra_meta = "", {}
-                            if jd_txt and not has_desc:
-                                job_item["content"] = clean_html(jd_txt)
-                            if extra_meta.get("company_name") and not _is_garbage_company_name(str(extra_meta["company_name"])) and _is_garbage_company_name(str(job_item.get("company_name") or "")):
-                                job_item["company_name"] = str(extra_meta["company_name"]).strip()
-                            if extra_meta.get("posted_at") and needs_exact_date:
-                                job_item["posted_at"] = extra_meta["posted_at"]
-                                if extra_meta.get("raw_timestamp"):
-                                    job_item["raw_timestamp"] = extra_meta["raw_timestamp"]
-                                job_item["date_source"] = extra_meta.get("date_source") or "json_ld"
-                            for mk in ("education", "employment_type", "work_mode", "department", "location", "salary"):
-                                if extra_meta.get(mk) and not job_item.get(mk):
-                                    job_item[mk] = extra_meta[mk]
-                                    if mk == "location":
-                                        job_item["is_us"] = 1 if _is_us_job(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
-                            if ((extra_meta.get("salary_min") is not None or extra_meta.get("salary_max") is not None)
-                                    and job_item.get("salary_min") is None and job_item.get("salary_max") is None):
-                                job_item["salary_min"] = extra_meta.get("salary_min")
-                                job_item["salary_max"] = extra_meta.get("salary_max")
-                                if extra_meta.get("salary_currency"):
-                                    job_item["salary_currency"] = extra_meta["salary_currency"]
-                                if extra_meta.get("salary_period"):
-                                    job_item["salary_period"] = extra_meta["salary_period"]
-                    await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs[:250]), return_exceptions=True)
-                    # Gentle second-pass retry for jobs still missing descriptions after transient 429s/timeouts.
-                    missing_jds = [j for j in valid_comp_jobs[:250] if len(str(j.get("content") or j.get("description") or "")) < 50]
-                    if missing_jds:
-                        detail_sem = asyncio.Semaphore(2)
-                        await asyncio.sleep(1.0)
-                        await asyncio.gather(*(_fill_jd(j, req_timeout=18.0) for j in missing_jds), return_exceptions=True)
-                    before_refilter = len(valid_comp_jobs)
-                    valid_comp_jobs = [
-                        j for j in valid_comp_jobs
-                        if _matches_job_filters(j, only_us=only_us, country=country, cutoff_dt=cutoff_dt, kw_clean=kw_clean)
-                    ]
+                    if platform not in _SINGLE_SOURCE_PLATFORMS:
+                        # Throttle Workday gently to avoid 429 bursts; pass company_slug for short Workable URLs.
+                        sem_size = 2 if platform == "workday" else 6
+                        detail_sem = asyncio.Semaphore(sem_size)
+                        async def _fill_jd(job_item: Dict[str, Any], req_timeout: float = 12.0):
+                            has_desc = len(str(job_item.get("content") or job_item.get("description") or "")) >= 50
+                            needs_exact_date = (not job_item.get("posted_at")) or job_item.get("date_source") in ("workday_relative", "paycom_relative")
+                            if not has_desc or needs_exact_date:
+                                async with detail_sem:
+                                    try:
+                                        jd_txt, extra_meta = await asyncio.wait_for(
+                                            fetch_jd_content_on_demand(
+                                                http, platform,
+                                                job_item.get("apply_url") or "",
+                                                company_slug=job_item.get("company_slug") or "",
+                                            ),
+                                            timeout=req_timeout,
+                                        )
+                                    except Exception:
+                                        jd_txt, extra_meta = "", {}
+                                if jd_txt and not has_desc:
+                                    job_item["content"] = clean_html(jd_txt)
+                                if extra_meta.get("company_name") and not _is_garbage_company_name(str(extra_meta["company_name"])) and _is_garbage_company_name(str(job_item.get("company_name") or "")):
+                                    job_item["company_name"] = str(extra_meta["company_name"]).strip()
+                                if extra_meta.get("posted_at") and needs_exact_date:
+                                    job_item["posted_at"] = extra_meta["posted_at"]
+                                    if extra_meta.get("raw_timestamp"):
+                                        job_item["raw_timestamp"] = extra_meta["raw_timestamp"]
+                                    job_item["date_source"] = extra_meta.get("date_source") or "json_ld"
+                                for mk in ("education", "employment_type", "work_mode", "department", "location", "salary"):
+                                    if extra_meta.get(mk) and not job_item.get(mk):
+                                        job_item[mk] = extra_meta[mk]
+                                        if mk == "location":
+                                            job_item["is_us"] = 1 if _is_us_job(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
+                                if ((extra_meta.get("salary_min") is not None or extra_meta.get("salary_max") is not None)
+                                        and job_item.get("salary_min") is None and job_item.get("salary_max") is None):
+                                    job_item["salary_min"] = extra_meta.get("salary_min")
+                                    job_item["salary_max"] = extra_meta.get("salary_max")
+                                    if extra_meta.get("salary_currency"):
+                                        job_item["salary_currency"] = extra_meta["salary_currency"]
+                                    if extra_meta.get("salary_period"):
+                                        job_item["salary_period"] = extra_meta["salary_period"]
+                        await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs[:250]), return_exceptions=True)
+                        # Gentle second-pass retry for jobs still missing descriptions after transient 429s/timeouts.
+                        missing_jds = [j for j in valid_comp_jobs[:250] if len(str(j.get("content") or j.get("description") or "")) < 50]
+                        if missing_jds:
+                            detail_sem = asyncio.Semaphore(2)
+                            await asyncio.sleep(1.0)
+                            await asyncio.gather(*(_fill_jd(j, req_timeout=18.0) for j in missing_jds), return_exceptions=True)
+                        before_refilter = len(valid_comp_jobs)
+                        valid_comp_jobs = [
+                            j for j in valid_comp_jobs
+                            if _matches_job_filters(j, only_us=only_us, country=country, cutoff_dt=cutoff_dt, kw_clean=kw_clean)
+                        ]
+                        dropped_count = before_refilter - len(valid_comp_jobs)
+                    else:
+                        dropped_count = 0
                     bt = board_telemetry[platform]
-                    bt["dropped_post_detail"] += before_refilter - len(valid_comp_jobs)
+                    bt["dropped_post_detail"] += dropped_count
                     for j in valid_comp_jobs:
                         bt["jobs"] += 1
                         clen = len(str(j.get("content") or j.get("description") or ""))
@@ -8156,26 +8178,30 @@ def main():
         asyncio.run(run_single())
         return
 
-    # 2. Batch input mode
+    # 2. Batch input mode (single-source platforms need no CSV input file)
     input_file = args.input
-    if not input_file:
-        # Default auto-selection
-        if args.platform == "greenhouse" and os.path.exists("greenhouse_companies_us_active.txt"):
-            input_file = "greenhouse_companies_us_active.txt"
-        elif os.path.exists(f"exports/us_{args.platform}_companies.csv"):
-            input_file = f"exports/us_{args.platform}_companies.csv"
-        elif os.path.exists("exports/us_companies_by_ats_master.csv"):
-            input_file = "exports/us_companies_by_ats_master.csv"
-        else:
-            print("Please specify an input file via --input <file.csv/txt>")
-            sys.exit(1)
+    if not input_file and args.platform in _SINGLE_SOURCE_PLATFORMS:
+        print(f"Running single-source platform directly (no CSV needed): {args.platform}")
+        targets = [(args.platform, args.platform)]
+    else:
+        if not input_file:
+            # Default auto-selection
+            if args.platform == "greenhouse" and os.path.exists("greenhouse_companies_us_active.txt"):
+                input_file = "greenhouse_companies_us_active.txt"
+            elif os.path.exists(f"exports/us_{args.platform}_companies.csv"):
+                input_file = f"exports/us_{args.platform}_companies.csv"
+            elif os.path.exists("exports/us_companies_by_ats_master.csv"):
+                input_file = "exports/us_companies_by_ats_master.csv"
+            else:
+                print("Please specify an input file via --input <file.csv/txt>")
+                sys.exit(1)
 
-    print(f"Loading companies from: {input_file} (default platform: {args.platform})")
-    targets = load_companies(input_file, default_platform=args.platform)
+        print(f"Loading companies from: {input_file} (default platform: {args.platform})")
+        targets = load_companies(input_file, default_platform=args.platform)
 
-    # Filter by platform if specific platform requested
-    if args.platform != "all":
-        targets = [(p, s) for (p, s) in targets if p == args.platform]
+        # Filter by platform if specific platform requested
+        if args.platform != "all":
+            targets = [(p, s) for (p, s) in targets if p == args.platform]
 
     # Deduplicate while preserving order
     seen = set()

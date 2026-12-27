@@ -17,6 +17,18 @@ from .wave1_us_api import (
     extract_paycor,
     extract_recruiterflow,
 )
+from .wave2_single_sources import (
+    extract_amazon,
+    extract_apple,
+    extract_bending_spoons,
+    extract_bytedance,
+    extract_google,
+    extract_remoteok,
+    extract_shopify,
+    extract_tiktok,
+    extract_weworkremotely,
+    extract_ycombinator,
+)
 
 HandlerFn = Callable[..., Any]
 
@@ -38,6 +50,17 @@ ADAPTER_HANDLERS: Dict[str, HandlerFn] = {
     "jibe": extract_jibe,
     "jobscore": extract_jobscore,
     "crelate": extract_crelate,
+    # Wave 2A (pure-HTTP single-company & single-source feeds)
+    "amazon": extract_amazon,
+    "apple": extract_apple,
+    "google": extract_google,
+    "shopify": extract_shopify,
+    "tiktok": extract_tiktok,
+    "bytedance": extract_bytedance,
+    "bending_spoons": extract_bending_spoons,
+    "remoteok": extract_remoteok,
+    "weworkremotely": extract_weworkremotely,
+    "ycombinator": extract_ycombinator,
 }
 
 # Platforms where load_companies() should forward board_url rather than bare slug
@@ -54,8 +77,19 @@ URL_ROUTED_PLATFORMS: FrozenSet[str] = frozenset({
     "isolved_hire",
 })
 
-# Reserved for future bulk single-source feeds (extended timeout in run_extractor).
-SINGLE_SOURCE_PLATFORMS: FrozenSet[str] = frozenset()
+# Single-company / single-source feeds (extended tiered timeouts, no CSV needed, self-enriching).
+SINGLE_SOURCE_PLATFORMS: FrozenSet[str] = frozenset({
+    "amazon",
+    "apple",
+    "google",
+    "shopify",
+    "tiktok",
+    "bytedance",
+    "bending_spoons",
+    "remoteok",
+    "weworkremotely",
+    "ycombinator",
+})
 
 __all__ = [
     "ADAPTER_HANDLERS",

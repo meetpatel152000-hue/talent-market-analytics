@@ -26,6 +26,9 @@ class TestAdapterRegistryAndLoader(unittest.TestCase):
             "hireology", "applicantpro", "isolved_hire", "paycor",
             "neogov", "clearcompany", "comeet", "recruiterflow",
             "jibe", "jobscore", "crelate",
+            "amazon", "apple", "google", "shopify", "tiktok",
+            "bytedance", "bending_spoons", "remoteok",
+            "weworkremotely", "ycombinator",
         }
         self.assertEqual(set(ADAPTER_HANDLERS), expected)
         self.assertTrue(expected.issubset(set(elj.PLATFORM_HANDLERS)))

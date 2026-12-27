@@ -1,0 +1,194 @@
+name: Single-Company & Single-Source Staging Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target single-company/single-source platform or batch'
+        required: true
+        type: choice
+        default: 'fast_batch'
+        options:
+          - fast_batch
+          - all_single
+          - remoteok
+          - weworkremotely
+          - bending_spoons
+          - tiktok
+          - bytedance
+          - shopify
+          - amazon
+          - apple
+          - google
+          - ycombinator
+      posted_within_days:
+        description: 'Recency filter (0 = all time)'
+        required: true
+        type: choice
+        default: '7'
+        options:
+          - '0'
+          - '1'
+          - '3'
+          - '7'
+          - '14'
+          - '30'
+      target_country:
+        description: 'Target country filter'
+        required: true
+        type: choice
+        default: 'us'
+        options:
+          - us
+          - india
+          - us_and_india
+          - all
+      full_content:
+        description: 'Fetch full job descriptions'
+        required: true
+        type: boolean
+        default: true
+      enrich_jobs:
+        description: 'Run jd-v13 enrichment'
+        required: true
+        type: boolean
+        default: true
+      sync_to_neon:
+        description: 'Publish to Neon (keep false during staging)'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-single-source-jobs
+  cancel-in-progress: false
+
+jobs:
+  plan-sources:
+    name: Plan Single-Source Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          INPUT_PLATFORM: ${{ github.event.inputs.platform || 'fast_batch' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          choice = os.environ["INPUT_PLATFORM"].strip()
+          fast = ["remoteok", "weworkremotely", "bending_spoons", "tiktok", "bytedance", "shopify"]
+          heavy = ["amazon", "apple", "google", "ycombinator"]
+          if choice == "fast_batch":
+              platforms = fast
+          elif choice == "all_single":
+              platforms = fast + heavy
+          else:
+              platforms = [choice]
+          matrix = {"platform": platforms}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix)}\n")
+          print("Selected platforms:", platforms)
+          PY
+
+  scrape-source:
+    name: Scrape ${{ matrix.platform }}
+    needs: plan-sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJson(needs.plan-sources.outputs.matrix) }}
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install aiohttp requests pydantic beautifulsoup4
+
+      - name: Run extractor
+        env:
+          PLAT: ${{ matrix.platform }}
+          DAYS: ${{ github.event.inputs.posted_within_days || '7' }}
+          COUNTRY: ${{ github.event.inputs.target_country || 'us' }}
+          FULL_CONTENT: ${{ github.event.inputs.full_content }}
+          ENRICH: ${{ github.event.inputs.enrich_jobs }}
+        run: |
+          DB="single_${PLAT}.db"
+          FLAGS="--platform ${PLAT} --output-db ${DB} --concurrency 6 --country ${COUNTRY}"
+          if [ "${DAYS}" != "0" ]; then
+            FLAGS="${FLAGS} --days ${DAYS}"
+          fi
+          if [ "${FULL_CONTENT}" = "true" ]; then
+            FLAGS="${FLAGS} --full-content"
+          fi
+          if [ "${ENRICH}" = "true" ]; then
+            FLAGS="${FLAGS} --enrich"
+          fi
+          echo "Running: python extract_live_jobs.py ${FLAGS}"
+          START_TS=$(date +%s)
+          python extract_live_jobs.py ${FLAGS}
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          python - "$DB" "$PLAT" "$ELAPSED" <<'PY'
+          import os, sqlite3, sys
+          db, plat, elapsed = sys.argv[1], sys.argv[2], sys.argv[3]
+          rows = jd_ok = avg_chars = 0
+          min_dt = max_dt = "-"
+          if os.path.exists(db):
+              conn = sqlite3.connect(db)
+              cur = conn.execute(
+                  "SELECT COUNT(*), SUM(CASE WHEN length(coalesce(content,'')) >= 50 THEN 1 ELSE 0 END), "
+                  "ROUND(AVG(CASE WHEN length(coalesce(content,'')) >= 50 THEN length(content) END)), "
+                  "MIN(substr(coalesce(posted_at,''),1,10)), MAX(substr(coalesce(posted_at,''),1,10)) "
+                  "FROM live_jobs"
+              ).fetchone()
+              rows = int(cur[0] or 0)
+              jd_ok = int(cur[1] or 0)
+              avg_chars = int(cur[2] or 0)
+              min_dt = cur[3] or "-"
+              max_dt = cur[4] or "-"
+              conn.close()
+          pct = (jd_ok * 100.0 / rows) if rows else 0.0
+          line = f"| `{plat}` | {rows:,} | {jd_ok:,} ({pct:.1f}%) | {avg_chars:,} | {min_dt} .. {max_dt} | {elapsed}s |"
+          print("SUMMARY:", line)
+          if s := os.getenv("GITHUB_STEP_SUMMARY"):
+              with open(s, "a", encoding="utf-8") as fh:
+                  fh.write("| Platform | Rows | JD >= 50ch | Avg Chars | Date Range | Elapsed |\n|---|---:|---:|---:|---|---:|\n")
+                  fh.write(line + "\n")
+          PY
+
+      - name: Upload SQLite artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "single-source-db-${{ matrix.platform }}"
+          path: "single_${{ matrix.platform }}.db"
+          retention-days: 3
+
+      - name: Optional Neon publish (off by default in staging)
+        if: ${{ github.event.inputs.sync_to_neon == 'true' }}
+        env:
+          ATS_JOBS_DATABASE_URL_9: ${{ secrets.ATS_JOBS_DATABASE_URL_9 }}
+          ATS_JOBS_DATABASE_URL_10: ${{ secrets.ATS_JOBS_DATABASE_URL_10 }}
+          ATS_JOBS_DATABASE_URL_11: ${{ secrets.ATS_JOBS_DATABASE_URL_11 }}
+          ATS_JOBS_DATABASE_URL_12: ${{ secrets.ATS_JOBS_DATABASE_URL_12 }}
+          ATS_JOBS_DATABASE_URL_13: ${{ secrets.ATS_JOBS_DATABASE_URL_13 }}
+          ATS_JOBS_DATABASE_URL_14: ${{ secrets.ATS_JOBS_DATABASE_URL_14 }}
+          ATS_JOBS_DATABASE_URL_15: ${{ secrets.ATS_JOBS_DATABASE_URL_15 }}
+        run: |
+          pip install "psycopg[binary]"
+          python sync_to_neon.py --db "single_${{ matrix.platform }}.db" --dedicated-ats-shards
