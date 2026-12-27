@@ -7,9 +7,10 @@ on:
         description: 'Target single-company/single-source platform or batch'
         required: true
         type: choice
-        default: 'fast_batch'
+        default: 'wave2b_batch'
         options:
           - fast_batch
+          - wave2b_batch
           - all_single
           - remoteok
           - weworkremotely
@@ -21,6 +22,12 @@ on:
           - apple
           - google
           - ycombinator
+          - mercor
+          - higherme
+          - harri
+          - edjoin
+          - apploi
+          - usajobs
       posted_within_days:
         description: 'Recency filter (0 = all time)'
         required: true
@@ -81,11 +88,14 @@ jobs:
           import json, os
           choice = os.environ["INPUT_PLATFORM"].strip()
           fast = ["remoteok", "weworkremotely", "bending_spoons", "tiktok", "bytedance", "shopify"]
+          wave2b = ["mercor", "higherme", "harri", "edjoin", "apploi"]
           heavy = ["amazon", "apple", "google", "ycombinator"]
           if choice == "fast_batch":
               platforms = fast
+          elif choice == "wave2b_batch":
+              platforms = wave2b
           elif choice == "all_single":
-              platforms = fast + heavy
+              platforms = fast + wave2b + heavy
           else:
               platforms = [choice]
           matrix = {"platform": platforms}
@@ -127,6 +137,7 @@ jobs:
           COUNTRY: ${{ github.event.inputs.target_country || 'us' }}
           FULL_CONTENT: ${{ github.event.inputs.full_content }}
           ENRICH: ${{ github.event.inputs.enrich_jobs }}
+          USAJOBS_API_KEY: ${{ secrets.USAJOBS_API_KEY }}
         run: |
           DB="single_${PLAT}.db"
           FLAGS="--platform ${PLAT} --output-db ${DB} --concurrency 6 --country ${COUNTRY}"

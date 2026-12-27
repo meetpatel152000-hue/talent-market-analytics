@@ -2891,7 +2891,10 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
 
 # Boards that page through slow HTML, small JSON pages, or per-job detail waves get a longer limit.
 # Each scraper stops at its own budget, a little under this limit, and keeps what it has.
-_PAGED_BOARD_PLATFORMS = frozenset({"avature", "fountain", "paycom"})
+_PAGED_BOARD_PLATFORMS = frozenset({
+    "avature", "fountain", "paycom",
+    "careerplug", "hiringthing", "applitrack", "catsone", "peopleadmin", "applicantstack",
+})
 _METADATA_ONLY_PLATFORMS = frozenset({"fountain"})
 _PAGED_BOARD_TIMEOUT = 60.0
 _PAGED_BOARD_BUDGET = 50.0
@@ -7822,6 +7825,12 @@ _SINGLE_SOURCE_TIMEOUTS: Dict[str, float] = {
     "google": 600.0,
     "amazon": 600.0,
     "ycombinator": 1200.0,
+    "mercor": 60.0,
+    "higherme": 120.0,
+    "usajobs": 300.0,
+    "edjoin": 600.0,
+    "harri": 600.0,
+    "apploi": 600.0,
 }
 
 

@@ -29,6 +29,22 @@ from .wave2_single_sources import (
     extract_weworkremotely,
     extract_ycombinator,
 )
+from .wave2b_single_sources import (
+    extract_apploi,
+    extract_edjoin,
+    extract_harri,
+    extract_higherme,
+    extract_mercor,
+    extract_usajobs,
+)
+from .wave3_us_boards import (
+    extract_applicantstack,
+    extract_applitrack,
+    extract_careerplug,
+    extract_catsone,
+    extract_hiringthing,
+    extract_peopleadmin,
+)
 
 HandlerFn = Callable[..., Any]
 
@@ -61,6 +77,20 @@ ADAPTER_HANDLERS: Dict[str, HandlerFn] = {
     "remoteok": extract_remoteok,
     "weworkremotely": extract_weworkremotely,
     "ycombinator": extract_ycombinator,
+    # Wave 2B (pure-HTTP US single-source feeds; usajobs env-gated)
+    "mercor": extract_mercor,
+    "higherme": extract_higherme,
+    "harri": extract_harri,
+    "edjoin": extract_edjoin,
+    "apploi": extract_apploi,
+    "usajobs": extract_usajobs,
+    # Wave 3 (pure-HTTP US multi-tenant ATS boards; staging CSVs)
+    "careerplug": extract_careerplug,
+    "hiringthing": extract_hiringthing,
+    "applitrack": extract_applitrack,
+    "catsone": extract_catsone,
+    "peopleadmin": extract_peopleadmin,
+    "applicantstack": extract_applicantstack,
 }
 
 # Platforms where load_companies() should forward board_url rather than bare slug
@@ -75,6 +105,12 @@ URL_ROUTED_PLATFORMS: FrozenSet[str] = frozenset({
     "jibe",
     "applicantpro",
     "isolved_hire",
+    "careerplug",
+    "hiringthing",
+    "applitrack",
+    "catsone",
+    "peopleadmin",
+    "applicantstack",
 })
 
 # Single-company / single-source feeds (extended tiered timeouts, no CSV needed, self-enriching).
@@ -89,6 +125,12 @@ SINGLE_SOURCE_PLATFORMS: FrozenSet[str] = frozenset({
     "remoteok",
     "weworkremotely",
     "ycombinator",
+    "mercor",
+    "higherme",
+    "harri",
+    "edjoin",
+    "apploi",
+    "usajobs",
 })
 
 __all__ = [
